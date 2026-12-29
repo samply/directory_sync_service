@@ -370,4 +370,10 @@ public abstract class DirectoryApi {
    * @return
    */
   public abstract List<String> fetchKnownCollectionIds(String countryCode);
+
+  public void setUseTransactions(boolean useTransactions) {
+  }
+
+  public void runTransaction() {
+  }
 }

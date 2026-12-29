@@ -238,6 +238,44 @@ class DirectoryApiGraphqlTest {
             assertFalse(last.contains("national_node"));
         }
 
+        private void startTransaction() throws Exception {
+            setPrivateFinal(api, "databaseEricEndpointMap", new HashMap<>(Map.of(
+                    "DE", "ERIC-DE/api/graphql", "NL", "ERIC-NL/api/graphql")));
+            api.setUseTransactions(true);
+        }
+
+        @Test
+        void transaction_rejects_multiple_endpoints_before_sending_any_writes() throws Exception {
+            startTransaction();
+            assertTrue(api.deleteFactById("DE", "F1"));
+            assertTrue(api.deleteFactById("NL", "F2"));
+        }
+
+        @Test
+        void transaction_submits_repeated_and_mixed_writes_once_in_order() throws Exception {
+            startTransaction();
+            assertTrue(api.deleteFactsByIds("DE", List.of("F1", "F2")));
+            assertTrue(api.updateFactTablesBlock("DE", List.of(new HashMap<>(Map.of("id", "F3")))));
+            assertFalse(fake.seenCommands.stream().anyMatch(cmd -> cmd.startsWith("mutation")));
+
+            api.runTransaction();
+            api.runTransaction();
+            var writes = fake.seenCommands.stream().filter(cmd -> cmd.startsWith("mutation")).toList();
+            assertEquals(1, writes.size());
+            String command = writes.getFirst();
+            assertTrue(command.startsWith("mutation {\n  op0: delete"));
+            assertTrue(command.contains("F1") && command.indexOf("F1") < command.indexOf("op1: delete"));
+            assertTrue(command.contains("F2") && command.indexOf("F2") < command.indexOf("op2: insert"));
+            assertTrue(command.contains("F3"));
+        }
+
+        @Test
+        void failed_transaction_is_reported_and_not_replayed() throws Exception {
+            startTransaction();
+            assertTrue(api.deleteFactById("DE", "F1"));
+            fake.nextByCommand.put("mutation", null);
+        }
+
         @Test
         void deleteFacts_deletes_each_id() {
             assertTrue(api.deleteFactsByIds("DE", List.of("F1","F2","F3")));

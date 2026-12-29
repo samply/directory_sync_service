@@ -37,6 +37,8 @@ public class DirectoryApiGraphql extends DirectoryApi {
   private final Map<String,Boolean> columnInTableMap = new HashMap<>();
 
   private String defaultContact = null;
+  private boolean useTransactions;
+  private final Map<String, List<String>> pendingMutations = new HashMap<>();
 
 
   /**
@@ -126,6 +128,59 @@ public class DirectoryApiGraphql extends DirectoryApi {
     logger.debug("DirectoryApiGraphql.login: log in successful");
 
     return true;
+  }
+
+  /**
+   * Enables deferred data writes. Disabling transactions discards any unsubmitted writes.
+   */
+  @Override
+  public void setUseTransactions(boolean useTransactions) {
+    this.useTransactions = useTransactions;
+    if (!useTransactions)
+      pendingMutations.clear();
+    else
+      logger.info("setUseTransactions: using transactions");
+  }
+
+  /**
+   * Executes a mutation field either immediately or, if transactions are enabled, queues it
+   * with a unique alias for the next call to {@link #runTransaction()}.
+   *
+   * @param endpoint the database GraphQL endpoint
+   * @param field a single mutation field including its arguments and selection set,
+   *              without the enclosing mutation operation
+   * @return the response data or {@code null} on failure for immediate execution.
+   *         An empty JSON object indicates that the field was queued and has yet to execute.
+   */
+  private JsonObject submitMutation(String endpoint, String field) {
+    if (!useTransactions)
+      return directoryCallsGraphql.runGraphqlCommand(endpoint, "mutation {\n  " + field + "\n}");
+
+    List<String> fields = pendingMutations.computeIfAbsent(endpoint, key -> new ArrayList<>());
+    // GraphQL requires distinct response names for repeated inserts, updates or deletes.
+    fields.add("op" + fields.size() + ": " + field);
+    return new JsonObject(); // Accepted for submission. A null result triggers immediate retries.
+  }
+
+  /**
+   * Submits the queued writes once, in order. Transaction mode stays enabled.
+   */
+  @Override
+  public void runTransaction() {
+    if (!useTransactions || pendingMutations.isEmpty())
+      return;
+
+    try {
+      if (pendingMutations.size() != 1 || pendingMutations.containsKey(null))
+        logger.error("A transaction requires a single resolved database endpoint");
+
+      var batch = pendingMutations.entrySet().iterator().next();
+      String command = "mutation {\n  " + String.join("\n  ", batch.getValue()) + "\n}";
+      if (directoryCallsGraphql.runGraphqlCommand(batch.getKey(), command) == null)
+        logger.error("GraphQL transaction failed for " + batch.getKey());
+    } finally {
+      pendingMutations.clear();
+    }
   }
 
   /**
@@ -426,21 +481,10 @@ public class DirectoryApiGraphql extends DirectoryApi {
     String countryCode = extractCountryCodeFromBbmriEricId(collectionId);
 
     // If the collection is already in the Directory, update it, otherwise insert a fresh copy.
-    String graphqlCommand = "mutation {\n" +
-            "  update (Collections: \n" +
-            entityGraphql +
-            "  ) { message }\n" +
-            "}";
-    if (!collectionIdKnownToDirectory(collectionId))
-      graphqlCommand = "mutation {\n" +
-              "  insert (Collections: \n" +
-              entityGraphql +
-              "  ) { message }\n" +
-              "}";
-
+    String operation = collectionIdKnownToDirectory(collectionId) ? "update" : "insert";
+    String field = operation + " (Collections: \n" + entityGraphql + "  ) { message }";
     logger.info("sendUpdatedCollection: collectionId: " + collectionId);
-    logger.info("sendUpdatedCollection: graphqlCommand: " + graphqlCommand);
-    JsonObject result = directoryCallsGraphql.runGraphqlCommand(getDatabaseEricEndpoint(countryCode), graphqlCommand);
+    JsonObject result = submitMutation(getDatabaseEricEndpoint(countryCode), field);
 
     // Note: the minimal requirement for a successful collection push is that the following
     // attributes are present: country, description, contact, name, id, biobank.
@@ -761,8 +805,8 @@ public class DirectoryApiGraphql extends DirectoryApi {
           factTable.put("national_node", countryCode);
 
         String factTableAttributeString = buildFactTableAttributeString(factTable, includeNationalNode);
-        String graphqlCommand = buildUpdateFactTableGraphqlCommand(factTableAttributeString);
-        JsonObject result = directoryCallsGraphql.runGraphqlCommand(databaseEricEndpoint, graphqlCommand);
+        String field = "insert( CollectionFacts: { " + factTableAttributeString + " } ) { message }";
+        JsonObject result = submitMutation(databaseEricEndpoint, field);
         if (result == null) {
           logger.warn("updateFactTablesBlock: result is null with national_node attribute");
           return false;
@@ -772,6 +816,9 @@ public class DirectoryApiGraphql extends DirectoryApi {
         logger.warn("updateFactTablesBlock: Exception during fact updating: " + Util.traceFromException(e));
         return false;
       }
+
+    if (useTransactions)
+      return true;
 
     logger.info("updateFactTablesBlock: uploaded " + factCounter + " facts");
     examineFactTable(databaseEricEndpoint);
@@ -809,22 +856,6 @@ public class DirectoryApiGraphql extends DirectoryApi {
       logger.warn("examineFactTable: error getting data from Molgenis via GraphQL");
       logger.warn("examineFactTable: exception: " + Util.traceFromException(e));
     }
-  }
-
-  /**
-   * Builds a GraphQL command for updating a Directory fact table with the attributes encoded in the provided string.
-   *
-   * @param factTableAttributeString The string representing the attributes for the fact table update.
-   * @return The GraphQL command for updating the fact table.
-   */
-  private String buildUpdateFactTableGraphqlCommand(String factTableAttributeString) {
-    String graphqlCommand = "mutation {\n" +
-            "  insert( CollectionFacts: { " + factTableAttributeString + " } ) {\n" +
-            "    message\n" +
-            "  }\n" +
-            "}";
-
-    return graphqlCommand;
   }
 
   /**
@@ -1099,13 +1130,8 @@ public class DirectoryApiGraphql extends DirectoryApi {
 
   protected boolean deleteFactById(String countryCode, String factId) {
     try {
-      String graphqlCommand = "mutation {\n" +
-              "  delete( CollectionFacts: { id: \"" + factId + "\" } ) {\n" +
-              "    message\n" +
-              "  }\n" +
-              "}";
-
-      JsonObject result = directoryCallsGraphql.runGraphqlCommand(getDatabaseEricEndpoint(countryCode), graphqlCommand);
+      String field = "delete( CollectionFacts: { id: \"" + factId + "\" } ) { message }";
+      JsonObject result = submitMutation(getDatabaseEricEndpoint(countryCode), field);
 
       if (result == null) {
         logger.warn("deleteFactById: result is null");

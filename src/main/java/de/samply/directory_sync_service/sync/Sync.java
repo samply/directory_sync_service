@@ -120,6 +120,8 @@ public class Sync {
             filterOutCollectionsNotInDirectory(fhirApi, directoryApi, directoryDefaultCollectionId);
         sanityCheckCollectionIdValues(fhirApi, directoryDefaultCollectionId);
 
+        directoryApi.setUseTransactions(true);
+
         // The Directory is very strict about diagnosis codes and will reject an entire collection
         // if even one code is not recognized. So first find out which codes it will accept and
         // make a note of them.
@@ -190,6 +192,8 @@ public class Sync {
             logger.info("syncWithDirectory: collection export complete");
             directoryApi.showCollectionsKnownToDirectory(collections);
         }
+
+        directoryApi.runTransaction();
 
         logger.info("syncWithDirectory: import metadata");
 
