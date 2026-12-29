@@ -1,4 +1,4 @@
-FROM debian:stable
+FROM debian:trixie-20261123
 
 RUN apt-get -y update && apt-get -y install curl
 
